@@ -1,3 +1,5 @@
+require('dotenv').config();
+
 process.env.TZ = 'Africa/Porto-Novo';
 
 const express = require('express');
@@ -11,7 +13,7 @@ const nodemailer = require('nodemailer'); // ✉️ Ajouté pour l'envoi d'e-mai
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const { initializeApp, cert, getApps } = require('firebase-admin/app');
-const { getFirestore } = require('firebase-admin/firestore');
+const { getFirestore, FieldValue } = require('firebase-admin/firestore');
 const serviceAccount = require('./serviceAccountKey.json');
 
 // Initialisation de Firebase Admin
@@ -22,6 +24,41 @@ if (getApps().length === 0) {
 }
 
 const db = getFirestore();
+
+const TOKEN_ENC_KEY_HEX = (process.env.TOKEN_ENC_KEY || '').trim();
+const TOKEN_ENC_KEY = /^[0-9a-fA-F]{64}$/.test(TOKEN_ENC_KEY_HEX)
+    ? Buffer.from(TOKEN_ENC_KEY_HEX, 'hex')
+    : null;
+
+function encryptDgiToken(plainToken) {
+    if (!plainToken) return null;
+    if (!TOKEN_ENC_KEY) {
+        throw new Error("Clé serveur TOKEN_ENC_KEY manquante ou invalide (64 hex requis).");
+    }
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', TOKEN_ENC_KEY, iv);
+    const encrypted = Buffer.concat([cipher.update(String(plainToken), 'utf8'), cipher.final()]);
+    const authTag = cipher.getAuthTag();
+    return `${iv.toString('hex')}:${authTag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+function decryptDgiToken(payloadOrPlain) {
+    if (!payloadOrPlain) return '';
+    const str = String(payloadOrPlain);
+    const parts = str.split(':');
+    if (parts.length !== 3) return str;
+    if (!TOKEN_ENC_KEY) {
+        throw new Error("Clé serveur TOKEN_ENC_KEY manquante pour déchiffrer le token DGI.");
+    }
+    const iv = Buffer.from(parts[0], 'hex');
+    const authTag = Buffer.from(parts[1], 'hex');
+    const ciphertext = Buffer.from(parts[2], 'hex');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', TOKEN_ENC_KEY, iv);
+    decipher.setAuthTag(authTag);
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+}
+
+
 const app = express();
 
 // ✉️ Configuration du transporteur SMTP pour noreply@centillion.online
@@ -86,32 +123,36 @@ const loginLimiter = rateLimit({
 // ==========================================
 // 🌟 2. SYSTÈMES DE MIROIR LOCAL (RC-LOCALDATA)
 // ==========================================
-const LOCAL_DATA_ROOT = path.join('C:', 'Users', 'TEST.DESKTOP-VS19RSE.000', 'OneDrive', 'Documents', 'IT RoomCheck', 'room-checker-service', 'RC-LOCALDATA');
+const LOCAL_DATA_ROOT = path.join(__dirname, 'RC-LOCALDATA');
 
 function saveToLocalMirror(hotelId, collectionName, docId, data) {
     if (!hotelId || !collectionName) return;
-    const dirPath = path.join(LOCAL_DATA_ROOT, 'hotels', hotelId, collectionName);
-    if (!fs.existsSync(dirPath)) {
-        fs.mkdirSync(dirPath, { recursive: true });
+    try {
+        const dirPath = path.join(LOCAL_DATA_ROOT, 'hotels', String(hotelId), String(collectionName));
+        if (!fs.existsSync(dirPath)) {
+            fs.mkdirSync(dirPath, { recursive: true });
+        }
+        const fileName = docId ? `${docId}.json` : `_collection.json`;
+        const filePath = path.join(dirPath, fileName);
+
+        let fileData = {};
+        if (fs.existsSync(filePath)) {
+            try { fileData = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch (e) { fileData = {}; }
+        }
+        if (docId) {
+            fileData = { ...fileData, ...data, id: docId, localUpdatedAt: new Date().toISOString() };
+        } else {
+            fileData = data;
+        }
+        fs.writeFileSync(filePath, JSON.stringify(fileData, null, 2), 'utf8');
+    } catch (e) {
+        console.error("Erreur écriture RC-LOCALDATA:", e.message);
     }
-    const fileName = docId ? `${docId}.json` : `_collection.json`;
-    const filePath = path.join(dirPath, fileName);
-    
-    let fileData = {};
-    if (fs.existsSync(filePath)) {
-        try { fileData = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch (e) { fileData = {}; }
-    }
-    if (docId) {
-        fileData = { ...fileData, ...data, id: docId, localUpdatedAt: new Date().toISOString() };
-    } else {
-        fileData = data;
-    }
-    fs.writeFileSync(filePath, JSON.stringify(fileData, null, 2), 'utf8');
 }
 
 function readFromLocalMirror(hotelId, collectionName, docId) {
     try {
-        const filePath = path.join(LOCAL_DATA_ROOT, 'hotels', hotelId, collectionName, docId ? `${docId}.json` : `_collection.json`);
+        const filePath = path.join(LOCAL_DATA_ROOT, 'hotels', String(hotelId), String(collectionName), docId ? `${docId}.json` : `_collection.json`);
         if (fs.existsSync(filePath)) {
             return JSON.parse(fs.readFileSync(filePath, 'utf8'));
         }
@@ -217,6 +258,41 @@ app.post('/api/generate-subscription-token', async (req, res) => {
     }
 });
 
+function randomFrom(chars, count = 1) {
+    const bytes = crypto.randomBytes(count);
+    let out = '';
+    for (let i = 0; i < count; i++) {
+        out += chars[bytes[i] % chars.length];
+    }
+    return out;
+}
+
+function generateRoomCheckHotelId(hotelName = '') {
+    const cleanHotelName = String(hotelName)
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .trim();
+
+    const firstWordRaw = cleanHotelName.split(/\s+/)[0] || 'HOTEL';
+    const firstWord = (firstWordRaw.replace(/[^a-zA-Z0-9]/g, '') || 'HOTEL').toUpperCase();
+
+    const UPPER = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    const LOWER = 'abcdefghijklmnopqrstuvwxyz';
+    const LETTERS = UPPER + LOWER;
+    const DIGITS = '0123456789';
+
+    const p1Upper = randomFrom(UPPER, 1);
+    const p2Lower = randomFrom(LOWER, 1);
+    const p3Digits5 = randomFrom(DIGITS, 5);
+    const p4Lower2 = randomFrom(LOWER, 2);
+    const p5Digits4 = randomFrom(DIGITS, 4);
+    const p6Lower2 = randomFrom(LOWER, 2);
+    const p7Digits3 = randomFrom(DIGITS, 3);
+    const p8LetterEnd = randomFrom(LETTERS, 1);
+
+    return `${firstWord}-RCK-${p1Upper}${p2Lower}${p3Digits5}${p4Lower2}${p5Digits4}${p6Lower2}${p7Digits3}${p8LetterEnd}`;
+}
+
 // ==========================================
 // 1. ROUTE D'INSCRIPTION D'UN NOUVEL HÔTEL
 // ==========================================
@@ -294,7 +370,10 @@ app.post('/api/register-hotel', async (req, res) => {
 
         await tokenDocRef.update({ used: true });
 
-        const hotelRef = await db.collection('hotels').add({
+        const customHotelId = generateRoomCheckHotelId(cleanName);
+        const hotelRef = db.collection('hotels').doc(customHotelId);
+
+        await hotelRef.set({
             name: cleanName,
             subscriptionPlan: planKey,
             roomLimits: {
@@ -305,7 +384,7 @@ app.post('/api/register-hotel', async (req, res) => {
             createdAt: new Date().toISOString()
         });
 
-        const hotelId = hotelRef.id;
+        const hotelId = customHotelId;
 
         const salt = await bcrypt.genSalt(10);
         const hashedPassword = await bcrypt.hash(password.trim(), salt);
@@ -332,18 +411,18 @@ app.post('/api/register-hotel', async (req, res) => {
         });
 
         saveToLocalMirror(hotelId, 'config', 'users', { hotelId, users: [creatorAdminUser] });
-        saveToLocalMirror(hotelId, '_meta', 'info', { 
-            name: cleanName, 
-            hotelId, 
+        saveToLocalMirror(hotelId, '_meta', 'info', {
+            name: cleanName,
+            hotelId,
             subscriptionPlan: planKey,
             roomLimits: planConfig,
-            otaSync: hotelOtaConfig 
+            otaSync: hotelOtaConfig
         });
 
         // ✉️ ENVOI DE L'E-MAIL DE BIENVENUE LORS DE L'INSCRIPTION DE L'HÔTEL
         try {
-            const frontendBaseUrl = (req.headers.origin || req.headers.referer || '').includes('centillion.online') 
-                ? 'https://roomcheck.centillion.online' 
+            const frontendBaseUrl = (req.headers.origin || req.headers.referer || '').includes('centillion.online')
+                ? 'https://roomcheck.centillion.online'
                 : 'http://localhost:3000';
 
             const loginUrl = `${frontendBaseUrl}/login.html`;
@@ -2136,8 +2215,28 @@ app.post('/api/execute-db-action', verifierPermissionServeur, async (req, res) =
         }
         else if (action === 'SET') {
             const finalDocId = docId || `doc_${Date.now()}`;
-            await collectionRef.doc(finalDocId).set(dataPayload || {}, { merge: true });
-            saveToLocalMirror(hotelId, collectionName, finalDocId, dataPayload);
+            let payloadToStore = { ...(dataPayload || {}) };
+
+            if (collectionName === 'fiscal_config' && payloadToStore.dgiProfile) {
+                const existingSnap = await collectionRef.doc(finalDocId).get();
+                const existingProfile = existingSnap.exists ? (existingSnap.data()?.dgiProfile || {}) : {};
+                const rawToken = String(payloadToStore.dgiProfile.emecefToken || '').trim();
+
+                const nextProfile = { ...payloadToStore.dgiProfile };
+                if (rawToken && !rawToken.includes('•')) {
+                    nextProfile.emecefTokenEncrypted = encryptDgiToken(rawToken);
+                    nextProfile.hasEmecefToken = true;
+                } else if (existingProfile.emecefTokenEncrypted) {
+                    nextProfile.emecefTokenEncrypted = existingProfile.emecefTokenEncrypted;
+                    nextProfile.hasEmecefToken = true;
+                }
+                delete nextProfile.emecefToken;
+                payloadToStore.dgiProfile = nextProfile;
+                payloadToStore['dgiProfile.emecefToken'] = FieldValue.delete();
+            }
+
+            await collectionRef.doc(finalDocId).set(payloadToStore, { merge: true });
+            saveToLocalMirror(hotelId, collectionName, finalDocId, payloadToStore);
             return res.json({ success: true, message: "Enregistrement (SET) effectué avec succès.", docId: finalDocId });
         }
         else if (action === 'GET') {
@@ -2263,28 +2362,24 @@ app.get('/api/hotels/:hotelId/bookings', async (req, res) => {
 
         snapshot.forEach(doc => {
             const data = doc.data();
-            let currentStatus = data.status || 'RÉSERVÉE';
+            const currentStatus = (data.status || 'RÉSERVÉE').toUpperCase();
             let calculatedStatus = currentStatus;
 
-            const checkIn = data.checkIn ? new Date(data.checkIn) : null;
             const checkOut = data.checkOut ? new Date(data.checkOut) : null;
 
-            if (checkIn && checkOut && !isNaN(checkIn) && !isNaN(checkOut)) {
-                if (now > checkOut) {
-                    calculatedStatus = 'TERMINÉE';
-                } else if (now >= checkIn && now <= checkOut) {
-                    calculatedStatus = 'OCCUPÉE';
-                } else if (now < checkIn) {
-                    if (currentStatus !== 'ANNULÉE') {
-                        calculatedStatus = 'RÉSERVÉE';
-                    }
-                }
+            // On ne force plus 'RÉSERVÉE' -> 'OCCUPÉE' automatiquement.
+            // Si une chambre a été passée en 'OCCUPÉE' (check-in effectué) et que checkOut est dépassé,
+            // on peut la passer en 'TERMINÉE' ; sinon on laisse 'RÉSERVÉE' intacte.
+            if (checkOut && !isNaN(checkOut) && now > checkOut && currentStatus === 'OCCUPÉE') {
+                calculatedStatus = 'TERMINÉE';
+            }
 
-                if (calculatedStatus !== currentStatus) {
-                    hasChanges = true;
-                    batch.update(doc.ref, { status: calculatedStatus });
-                    data.status = calculatedStatus;
-                }
+            if (calculatedStatus !== currentStatus) {
+                hasChanges = true;
+                batch.update(doc.ref, { status: calculatedStatus });
+                data.status = calculatedStatus;
+            } else {
+                data.status = currentStatus;
             }
 
             bookings.push({
@@ -2410,6 +2505,710 @@ async function syncAllHotelsOtaCalendars() {
 }
 
 setInterval(syncAllHotelsOtaCalendars, 30 * 60 * 1000);
+
+
+// ============================================================================
+// MODULE DGI BÉNIN (e-MCF / SYGMEF) — TEST & PRODUCTION CONFIGURABLE
+// ============================================================================
+
+/**
+ * Récupère et normalise la configuration DGI depuis Firestore (fiscal_config/default)
+ */
+async function getDgiConfig(hotelId) {
+  if (!hotelId) {
+    throw new Error("Identifiant d'hôtel (hotelId) manquant dans la requête.");
+  }
+
+  const snap = await db
+    .collection('hotels')
+    .doc(String(hotelId))
+    .collection('fiscal_config')
+    .doc('default')
+    .get();
+
+  if (!snap.exists) {
+    throw new Error(`No Config found (hotels/${hotelId}/fiscal_config/default).`);
+  }
+
+  const data = snap.data() || {};
+  const profile = data.dgiProfile || data.fiscalProfile || {};
+
+  const baseUrl = normalizeEmcefBaseUrl(
+    profile.emecefApiUrl,
+    'https://sygmef-test.impots.bj/emcf'
+  );
+  const token = decryptDgiToken(profile.emecefTokenEncrypted || profile.emecefToken || '').trim();
+  const ifu = String(profile.ifu || '').replace(/\s+/g, '');
+  const nim = String(profile.nim || '').trim();
+
+  if (!token) throw new Error("Fiscal Token OK ¡.");
+  if (!ifu || ifu.length !== 13) throw new Error("Fiscal ID ¡.");
+
+  return {
+    baseUrl,
+    token,
+    ifu,
+    nim,
+    isProd: baseUrl.includes('sygmef.impots.bj') && !baseUrl.includes('test'),
+    vatRate: typeof data.vatRate === 'number' ? data.vatRate : 18,
+    cityTaxPerNight: typeof data.cityTaxPerNight === 'number' ? data.cityTaxPerNight : Number(data.fixedAmount || 0)
+  };
+}
+
+function computeBookingServerTotals(booking = {}, fiscalData = {}) {
+  const checkInDate = booking.checkIn ? new Date(booking.checkIn) : null;
+  const checkOutDate = booking.checkOut ? new Date(booking.checkOut) : null;
+
+  let nights = Number(booking.nights || booking.nightCount || 0);
+  if (!nights && checkInDate && checkOutDate && !isNaN(checkInDate) && !isNaN(checkOutDate)) {
+    const diffMs = checkOutDate.getTime() - checkInDate.getTime();
+    nights = Math.max(1, Math.ceil(diffMs / (1000 * 60 * 60 * 24)));
+  }
+  if (!nights || nights < 1) nights = 1;
+
+  const nightlyRate = Number(
+    booking.nightlyRate ??
+    booking.roomPrice ??
+    booking.ratePerNight ??
+    booking.pricePerNight ??
+    0
+  );
+
+  const rawRoomAmount = Number(
+    booking.roomAmount ??
+    booking.totalRoomAmount ??
+    booking.accommodationAmount ??
+    booking.price ??
+    0
+  );
+
+  const roomAmount = Math.round(rawRoomAmount > 0 ? rawRoomAmount : nightlyRate * nights);
+
+  const fnbConsumptions = Array.isArray(booking.fnbConsumptions) ? booking.fnbConsumptions : [];
+  const fnbFromArray = fnbConsumptions.reduce((sum, entry) => {
+    const val = Number(entry?.total ?? entry?.amount ?? entry?.price ?? 0);
+    return sum + (isNaN(val) ? 0 : val);
+  }, 0);
+
+  const rawFnbAmount = Number(booking.fnbAmount ?? booking.totalFnbAmount ?? 0);
+  const fnbAmount = Math.round(rawFnbAmount > 0 ? rawFnbAmount : fnbFromArray);
+
+  const cityTaxPerNight = Math.round(
+    Number(
+      booking.cityTaxPerNight ??
+      fiscalData.cityTaxPerNight ??
+      fiscalData.fixedAmount ??
+      0
+    )
+  );
+  const cityTaxTotal = Math.round(
+    Number(
+      booking.cityTaxTotal ??
+      (cityTaxPerNight * nights)
+    )
+  );
+
+  const rawNetPayable = Number(booking.netPayable ?? booking.totalAmount ?? 0);
+  const totalTtc = Math.round(rawNetPayable > 0 ? rawNetPayable : (roomAmount + fnbAmount + cityTaxTotal));
+
+  return {
+    nights,
+    roomAmount,
+    fnbAmount,
+    cityTaxTotal,
+    totalTtc
+  };
+}
+
+/**
+ * Helper d'appel HTTP vers l'API e-MCF DGI Bénin
+ */
+async function callEmcefApi(baseUrl, token, endpoint, method = 'GET', body = null) {
+  const url = `${baseUrl}${endpoint}`;
+  const options = {
+    method,
+    headers: {
+      'Authorization': `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      'Accept': 'application/json'
+    }
+  };
+  if (body) {
+    options.body = JSON.stringify(body);
+  }
+
+  const response = await fetch(url, options);
+  const rawText = await response.text();
+  let json;
+  try {
+    json = JSON.parse(rawText);
+  } catch (e) {
+    json = { raw: rawText };
+  }
+
+  if (!response.ok) {
+    const errMsg = json.description || json.message || json.error || `Erreur HTTP ${response.status} DGI`;
+    const err = new Error(errMsg);
+    err.status = response.status;
+    err.dgiDetails = json;
+    throw err;
+  }
+
+  return json;
+}
+
+function extractLastSixDigits(value) {
+  const digitsOnly = String(value || '').replace(/\D/g, '');
+  if (digitsOnly.length >= 6) {
+    return digitsOnly.slice(-6);
+  }
+  return '';
+}
+
+app.post('/api/dgi/certify', async (req, res) => {
+  try {
+    const {
+      hotelId,
+      sourceType = 'FNB_DIRECT',
+      sourceId = '',
+      invoiceNumber = '',
+      batchIndex = null,
+      invoiceType = 'FV',
+      referenceOrigin = '',
+      paymentMode = 'ESPECES',
+      operatorName = 'Caissier',
+      client = {},
+      items = []
+    } = req.body;
+
+    const config = await getDgiConfig(hotelId);
+
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ success: false, error: "Aucun article à certifier." });
+    }
+
+    const normalizedType = String(invoiceType || 'FV').toUpperCase() === 'FA' ? 'FA' : 'FV';
+
+    // Mapping des modes de paiement vers la nomenclature stricte DGI Bénin
+    const paymentMap = {
+      'ESPECES': 'ESPECES',
+      'CASH': 'ESPECES',
+      'MOBILEMONEY': 'MOBILEMONEY',
+      'MOMO': 'MOBILEMONEY',
+      'CARTEBANCAIRE': 'CARTEBANCAIRE',
+      'CARD': 'CARTEBANCAIRE',
+      'TPE': 'CARTEBANCAIRE',
+      'VIREMENT': 'VIREMENT',
+      'CHEQUES': 'CHEQUES',
+      'CREDIT': 'CREDIT'
+    };
+    const dgiPaymentType = paymentMap[String(paymentMode).toUpperCase()] || 'ESPECES';
+
+    // Construction des lignes d'articles au format strict e-MCF (prix TTC en entiers FCFA)
+    let totalAmount = 0;
+    const dgiItems = items.map((item) => {
+      const qty = Number(item.quantity || item.qty || 1);
+      const unitPrice = Math.round(Number(item.price || item.unitPrice || 0));
+      // Groupe A = Exonéré (0%), Groupe B = Taxable TVA 18% (par défaut)
+      const taxGroup = ['A', 'B', 'C', 'D', 'E', 'F'].includes(item.taxGroup) ? item.taxGroup : 'B';
+
+      totalAmount += unitPrice * qty;
+
+      const line = {
+        name: String(item.name || 'Article').substring(0, 120),
+        price: unitPrice,
+        quantity: qty,
+        taxGroup: taxGroup
+      };
+
+      // Taxe spécifique (ex: taxe de séjour par nuitée si applicable)
+      if (item.specificTax && Number(item.specificTax) > 0) {
+        line.taxSpecific = Math.round(Number(item.specificTax));
+        totalAmount += line.taxSpecific * qty;
+      }
+
+      return line;
+    });
+
+    // Construction du payload e-MCF DGI
+    const invoicePayload = {
+      ifu: config.ifu,
+      type: normalizedType, // 'FV' ou 'FA'
+      items: dgiItems,
+      operator: {
+        id: '1',
+        name: String(operatorName || 'Caissier').substring(0, 60)
+      },
+      payment: [
+        {
+          name: dgiPaymentType,
+          amount: totalAmount
+        }
+      ]
+    };
+
+    // Ajout des infos client si fournies (IFU client obligatoire uniquement si client assujetti)
+    if (client && (client.name || client.ifu)) {
+      invoicePayload.client = {};
+      if (client.ifu && String(client.ifu).replace(/\s+/g, '').length === 13) {
+        invoicePayload.client.ifu = String(client.ifu).replace(/\s+/g, '');
+      }
+      if (client.name) invoicePayload.client.name = String(client.name).substring(0, 100);
+      if (client.phone) invoicePayload.client.contact = String(client.phone).substring(0, 40);
+      if (client.address) invoicePayload.client.address = String(client.address).substring(0, 100);
+    }
+
+    const cleanReferenceOrigin = String(referenceOrigin || '').replace(/-/g, '').trim();
+
+    // Référence obligatoire pour une Facture d'Avoir (FA)
+    if (normalizedType === 'FA') {
+      if (cleanReferenceOrigin.length !== 24) {
+        return res.status(400).json({
+          success: false,
+          error: "Pour une facture d'avoir (FA), la référence MECeF d'origine (24 caractères) est obligatoire."
+        });
+      }
+      invoicePayload.reference = cleanReferenceOrigin;
+    }
+
+    // ÉTAPE A : Soumission de la facture à l'API e-MCF (POST /api/invoice)
+    const submitRes = await callEmcefApi(config.baseUrl, config.token, '/api/invoice', 'POST', invoicePayload);
+
+    if (!submitRes || !submitRes.uid) {
+      throw new Error("La DGI n'a pas retourné d'UID de transaction valide.");
+    }
+
+    // ÉTAPE B : Confirmation immédiate de la facture (PUT /api/invoice/{uid}/confirm)
+    const confirmRes = await callEmcefApi(
+      config.baseUrl,
+      config.token,
+      `/api/invoice/${submitRes.uid}/confirm`,
+      'PUT'
+    );
+
+    // Formatage lisible du code MECeF/DGI (ex: XXXX-XXXX-XXXX-XXXX-XXXX-XXXX)
+    const rawCode = String(confirmRes.codeMECeFDGI || '');
+    const formattedCode = rawCode.match(/.{1,4}/g)?.join('-') || rawCode;
+
+    // Extraction des 6 derniers chiffres pour l'ID du document
+    const lastSixDigits =
+      extractLastSixDigits(invoiceNumber) ||
+      extractLastSixDigits(rawCode) ||
+      extractLastSixDigits(confirmRes.counters) ||
+      extractLastSixDigits(sourceId);
+
+    const docId = String(lastSixDigits || sourceId || submitRes.uid || Date.now());
+
+    const dgiSignature = {
+      certified: true,
+      type: normalizedType,
+      environment: config.isProd ? 'PROD' : 'TEST',
+      uid: submitRes.uid,
+      ifu: config.ifu,
+      nim: confirmRes.nim || config.nim,
+      codeMECeFDGI: rawCode,
+      codeMECeFDGIFormatted: formattedCode,
+      qrCode: confirmRes.qrCode || '',
+      dateTime: confirmRes.dateTime || new Date().toISOString(),
+      counters: confirmRes.counters || '',
+      totals: {
+        totalAmount,
+        hab: submitRes.hab || 0, // Montant HT groupe B
+        vab: submitRes.vab || 0, // Montant TVA groupe B
+        taa: submitRes.taa || 0, // Montant Exonéré groupe A
+        tab: submitRes.tab || 0  // Montant TTC groupe B
+      }
+    };
+
+    // ÉTAPE C : Sauvegarde automatique dans Firestore selon l'origine de la vente
+    if (hotelId) {
+      const hotelRef = db.collection('hotels').doc(String(hotelId));
+      const nowIso = new Date().toISOString();
+
+      if (sourceType === 'FNB_DIRECT') {
+        const subFolder = normalizedType.toLowerCase(); // 'fv' ou 'fa'
+        const typeDocRef = hotelRef.collection('direct_sales').doc(subFolder);
+
+        // Matérialise le document 'fv' ou 'fa' pour éviter un document fantôme
+        await typeDocRef.set({ id: subFolder, type: normalizedType }, { merge: true });
+
+        const directSalePayload = {
+          id: docId,
+          ticketId: docId,
+          invoiceNumber: docId,
+          invoiceType: normalizedType,
+          sourceId: sourceId ? String(sourceId) : docId,
+          referenceOrigin: normalizedType === 'FA' ? cleanReferenceOrigin : null,
+          clientName: client?.name || 'Client comptoir',
+          totalAmount,
+          dgiSignature,
+          dgiStatus: 'CERTIFIED',
+          updatedAt: nowIso
+        };
+
+        await typeDocRef.collection('tickets').doc(docId).set(directSalePayload, { merge: true });
+      } else if (sourceType === 'FNB_ROOM' && sourceId && batchIndex !== null) {
+        const bookingRef = hotelRef.collection('bookings').doc(String(sourceId));
+        const bookingSnap = await bookingRef.get();
+        if (bookingSnap.exists) {
+          const consumptions = bookingSnap.data().fnbConsumptions || [];
+          if (consumptions[batchIndex]) {
+            consumptions[batchIndex].id = docId;
+            consumptions[batchIndex].ticketId = docId;
+            consumptions[batchIndex].dgiSignature = dgiSignature;
+            consumptions[batchIndex].dgiStatus = 'CERTIFIED';
+            consumptions[batchIndex].invoiceNumber = docId;
+            await bookingRef.update({ fnbConsumptions: consumptions });
+          }
+        }
+      } else if (sourceType === 'ISSUED_INVOICE') {
+        await hotelRef
+          .collection('issued_invoices')
+          .doc(normalizedType)
+          .collection('invoices')
+          .doc(docId)
+          .set({
+            id: docId,
+            ticketId: docId,
+            invoiceNumber: docId,
+            invoiceType: normalizedType,
+            sourceId: sourceId ? String(sourceId) : docId,
+            dgiSignature,
+            dgiStatus: 'CERTIFIED',
+            updatedAt: nowIso
+          }, { merge: true });
+      }
+    }
+
+    return res.json({
+      success: true,
+      id: docId,
+      ticketId: docId,
+      docId,
+      invoiceNumber: docId,
+      dgiSignature
+    });
+
+  } catch (err) {
+    console.error('[DGI CERTIFY ERROR]', err.message, err.dgiDetails || '');
+    return res.status(err.status || 500).json({
+      success: false,
+      error: err.message,
+      details: err.dgiDetails || null
+    });
+  }
+});
+
+app.post('/api/dgi/certify-booking', async (req, res) => {
+  try {
+    const {
+      hotelId,
+      bookingId,
+      invoiceType = 'FV',
+      referenceOrigin = '',
+      paymentMode = 'ESPECES',
+      operatorName = 'Réceptionniste',
+      client = {},
+      bookingData = null
+    } = req.body || {};
+
+    if (!hotelId || !bookingId) {
+      return res.status(400).json({
+        success: false,
+        error: "hotelId et bookingId sont requis pour certifier une réservation."
+      });
+    }
+
+    const normalizedType = String(invoiceType || 'FV').toUpperCase() === 'FA' ? 'FA' : 'FV';
+    const cleanRef = normalizedType === 'FA'
+      ? String(referenceOrigin || '').replace(/-/g, '').trim()
+      : '';
+
+    if (normalizedType === 'FA' && cleanRef.length !== 24) {
+      return res.status(400).json({
+        success: false,
+        error: "Pour une facture d'avoir (FA), la référence MECeF d'origine (24 caractères) est obligatoire."
+      });
+    }
+
+    const config = await getDgiConfig(hotelId);
+    const hotelRef = db.collection('hotels').doc(String(hotelId));
+
+    const [fiscalSnap, bookingSnap] = await Promise.all([
+      hotelRef.collection('fiscal_config').doc('default').get(),
+      hotelRef.collection('bookings').doc(String(bookingId)).get()
+    ]);
+
+    const fiscalData = fiscalSnap.exists ? fiscalSnap.data() : {};
+    const booking = bookingSnap.exists
+      ? { id: bookingSnap.id, ...bookingSnap.data(), ...(bookingData || {}) }
+      : (bookingData ? { id: String(bookingId), ...bookingData } : null);
+
+    if (!booking) {
+      return res.status(404).json({
+        success: false,
+        error: `Réservation ${bookingId} introuvable.`
+      });
+    }
+
+    const totals = computeBookingServerTotals(booking, fiscalData);
+
+    if (totals.totalTtc <= 0) {
+      return res.status(400).json({
+        success: false,
+        error: "Le montant TTC de la réservation est nul ou invalide."
+      });
+    }
+
+    const paymentMap = {
+      'ESPECES': 'ESPECES',
+      'CASH': 'ESPECES',
+      'MOBILEMONEY': 'MOBILEMONEY',
+      'MOMO': 'MOBILEMONEY',
+      'CARTEBANCAIRE': 'CARTEBANCAIRE',
+      'CARD': 'CARTEBANCAIRE',
+      'TPE': 'CARTEBANCAIRE',
+      'VIREMENT': 'VIREMENT',
+      'CHEQUES': 'CHEQUES',
+      'CREDIT': 'CREDIT'
+    };
+    const dgiPaymentType = paymentMap[String(paymentMode || booking.paymentMethod || 'ESPECES').toUpperCase()] || 'ESPECES';
+
+    const roomLabel = booking.roomNumber || booking.room || '-';
+    const dgiItems = [
+      {
+        name: normalizedType === 'FA'
+          ? `Avoir Séjour Chambre ${roomLabel} (${totals.nights} nuit(s))`
+          : `Séjour Chambre ${roomLabel} (${totals.nights} nuit(s))`,
+        price: totals.totalTtc,
+        quantity: 1,
+        taxGroup: 'B'
+      }
+    ];
+
+    const invoicePayload = {
+      ifu: config.ifu,
+      type: normalizedType,
+      items: dgiItems,
+      operator: {
+        id: '1',
+        name: String(operatorName || 'Réceptionniste').substring(0, 60)
+      },
+      payment: [
+        {
+          name: dgiPaymentType,
+          amount: totals.totalTtc
+        }
+      ]
+    };
+
+    const resolvedClientName = client?.name || booking.clientName || booking.guestName || '';
+    const resolvedClientIfu = String(client?.ifu || booking.clientIfu || '').replace(/\s+/g, '');
+    const resolvedClientPhone = client?.phone || booking.clientPhone || booking.phone || '';
+    const resolvedClientAddress = client?.address || booking.clientAddress || '';
+
+    if (resolvedClientName || resolvedClientIfu.length === 13) {
+      invoicePayload.client = {};
+      if (resolvedClientIfu.length === 13) {
+        invoicePayload.client.ifu = resolvedClientIfu;
+      }
+      if (resolvedClientName) {
+        invoicePayload.client.name = String(resolvedClientName).substring(0, 100);
+      }
+      if (resolvedClientPhone) {
+        invoicePayload.client.contact = String(resolvedClientPhone).substring(0, 40);
+      }
+      if (resolvedClientAddress) {
+        invoicePayload.client.address = String(resolvedClientAddress).substring(0, 100);
+      }
+    }
+
+    if (normalizedType === 'FA') {
+      invoicePayload.reference = cleanRef;
+    }
+
+    const submitRes = await callEmcefApi(config.baseUrl, config.token, '/api/invoice', 'POST', invoicePayload);
+
+    if (!submitRes || !submitRes.uid) {
+      throw new Error("La DGI n'a pas retourné d'UID de transaction valide.");
+    }
+
+    const confirmRes = await callEmcefApi(
+      config.baseUrl,
+      config.token,
+      `/api/invoice/${submitRes.uid}/confirm`,
+      'PUT'
+    );
+
+    const rawCode = String(confirmRes.codeMECeFDGI || '');
+    const formattedCode = rawCode.match(/.{1,4}/g)?.join('-') || rawCode;
+
+    const dgiSignature = {
+      certified: true,
+      type: normalizedType,
+      environment: config.isProd ? 'PROD' : 'TEST',
+      uid: submitRes.uid,
+      ifu: config.ifu,
+      nim: confirmRes.nim || config.nim,
+      codeMECeFDGI: rawCode,
+      codeMECeFDGIFormatted: formattedCode,
+      qrCode: confirmRes.qrCode || '',
+      dateTime: confirmRes.dateTime || new Date().toISOString(),
+      counters: confirmRes.counters || '',
+      totals: {
+        totalAmount: totals.totalTtc,
+        roomAmount: totals.roomAmount,
+        fnbAmount: totals.fnbAmount,
+        cityTaxTotal: totals.cityTaxTotal,
+        hab: submitRes.hab || 0,
+        vab: submitRes.vab || 0,
+        taa: submitRes.taa || 0,
+        tab: submitRes.tab || 0
+      }
+    };
+
+    const bookingUpdate = {
+      dgiNormalized: true,
+      dgiMecefCode: formattedCode || rawCode,
+      dgiQrCode: dgiSignature.qrCode,
+      dgiNormalizedAt: dgiSignature.dateTime,
+      dgiSignature,
+      updatedAt: new Date().toISOString()
+    };
+
+    if (bookingSnap.exists) {
+      await bookingSnap.ref.set(bookingUpdate, { merge: true });
+    }
+
+    const nowIso = new Date().toISOString();
+    const currency = booking.currency || fiscalData.currency || 'XOF';
+    const fvDocId = `checkout_${bookingId}`;
+    const invoiceDocId = normalizedType === 'FA'
+      ? `fa_${bookingId}_${Date.now()}`
+      : fvDocId;
+
+    const issuedInvoicesRootRef = hotelRef.collection('issued_invoices');
+    const fvDocRef = issuedInvoicesRootRef.doc('FV');
+    const targetDocRef = issuedInvoicesRootRef.doc(normalizedType);
+
+    const fvCollectionRef = fvDocRef.collection('invoices');
+    const targetCollectionRef = targetDocRef.collection('invoices');
+
+    // Matérialise le document cible (FV ou FA) pour éviter le statut "document fantôme" dans la console
+    await targetDocRef.set({ type: normalizedType }, { merge: true });
+
+    const invoiceRecord = {
+      id: invoiceDocId,
+      bookingId: String(bookingId),
+      invoiceType: normalizedType,
+      referenceOrigin: normalizedType === 'FA' ? cleanRef : null,
+      sourceType: normalizedType === 'FA' ? 'CREDIT_NOTE_FA' : 'CHECKOUT_BOOKING',
+      clientName: resolvedClientName || 'Client comptoir',
+      roomNumber: String(roomLabel),
+      netPayable: totals.totalTtc,
+      totalAmount: totals.totalTtc,
+      currency,
+      dgiSignature,
+      dgiStatus: 'CERTIFIED',
+      updatedAt: nowIso
+    };
+
+    if (normalizedType === 'FV') {
+      invoiceRecord.createdAt = nowIso;
+    } else {
+      invoiceRecord.issuedAt = nowIso;
+      // S'assure aussi que FV existe si on y marque creditedByFa
+      await fvDocRef.set({ type: 'FV' }, { merge: true });
+      await fvCollectionRef.doc(fvDocId).set({
+        creditedByFa: true,
+        hasCreditNote: true,
+        faDocId: invoiceDocId,
+        faCode: formattedCode || rawCode,
+        creditedAt: nowIso,
+        updatedAt: nowIso
+      }, { merge: true });
+    }
+
+    await targetCollectionRef.doc(invoiceDocId).set(invoiceRecord, { merge: true });
+
+    saveToLocalMirror(hotelId, 'bookings', String(bookingId), {
+      ...(booking || {}),
+      ...bookingUpdate
+    });
+
+    return res.json({
+      success: true,
+      invoiceType: normalizedType,
+      invoiceDocId,
+      dgiSignature
+    });
+  } catch (err) {
+    console.error('[DGI CERTIFY BOOKING ERROR]', err.message, err.dgiDetails || '');
+    return res.status(err.status || 500).json({
+      success: false,
+      error: err.message,
+      details: err.dgiDetails || null
+    });
+  }
+});
+
+function normalizeEmcefBaseUrl(rawUrl, fallbackUrl = 'https://developper.impots.bj/sygmef-emcf') {
+  let clean = String(rawUrl || fallbackUrl).trim().replace(/\/+$/, '');
+  clean = clean.replace(/\/sygmef-test\/verification$/i, '');
+  clean = clean.replace(/\/api\/invoice(\/.*)?$/i, '');
+  return clean || fallbackUrl;
+}
+
+app.post('/api/dgi/test-connection', async (req, res) => {
+  try {
+    const { hotelId, emecefApiUrl, emecefToken, ifu, nim } = req.body || {};
+
+    let savedConfig = null;
+    if (hotelId) {
+      try {
+        savedConfig = await getDgiConfig(hotelId);
+      } catch (_) {}
+    }
+
+    const baseUrl = normalizeEmcefBaseUrl(
+      emecefApiUrl || savedConfig?.baseUrl,
+      'https://developper.impots.bj/sygmef-emcf'
+    );
+    const rawTestToken = String(emecefToken || '').trim();
+    const token = (rawTestToken && !rawTestToken.includes('•'))
+      ? decryptDgiToken(rawTestToken).trim()
+      : String(savedConfig?.token || '').trim();
+    const cleanIfu = String(ifu || savedConfig?.ifu || '').replace(/\s+/g, '');
+    const cleanNim = String(nim || savedConfig?.nim || '').trim();
+
+    if (!token) {
+      return res.status(400).json({
+        success: false,
+        error: "Token JWT / clé API e-MCF manquant pour tester la connexion."
+      });
+    }
+
+    // Appel réel vers GET /api/invoice avec le token d'authentification
+    const apiRes = await callEmcefApi(baseUrl, token, '/api/invoice', 'GET');
+
+    return res.json({
+      success: true,
+      message: "Connexion réelle établie avec le serveur e-MCF.",
+      baseUrl,
+      ifu: cleanIfu || null,
+      nim: cleanNim || null,
+      emcefInfo: apiRes || null
+    });
+  } catch (err) {
+    console.error('[DGI TEST CONNECTION ERROR]', err.message, err.dgiDetails || '');
+    return res.status(err.status || 502).json({
+      success: false,
+      error: err.message || "Échec de la connexion avec le serveur e-MCF.",
+      details: err.dgiDetails || null
+    });
+  }
+});
+
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
