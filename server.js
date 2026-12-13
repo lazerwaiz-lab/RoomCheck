@@ -2665,22 +2665,35 @@ function extractLastSixDigits(value) {
   return '';
 }
 
-app.post('/api/dgi/certify', async (req, res) => {
-  try {
-    const {
-      hotelId,
-      sourceType = 'FNB_DIRECT',
-      sourceId = '',
-      invoiceNumber = '',
-      batchIndex = null,
-      invoiceType = 'FV',
-      referenceOrigin = '',
-      paymentMode = 'ESPECES',
-      operatorName = 'Caissier',
-      client = {},
-      items = []
-    } = req.body;
+const inflightCertifications = new Map();
 
+app.post('/api/dgi/certify', async (req, res) => {
+  const {
+    hotelId,
+    sourceType = 'FNB_DIRECT',
+    sourceId = '',
+    docId: requestedDocId = '',
+    invoiceNumber = '',
+    batchIndex = null,
+    invoiceType = 'FV',
+    referenceOrigin = '',
+    paymentMode = 'ESPECES',
+    operatorName = 'Caissier',
+    client = {},
+    items = []
+  } = req.body;
+
+  const lockKey = `${hotelId || ''}::${sourceType || ''}::${requestedDocId || sourceId || ''}::${invoiceNumber || ''}`;
+  if (inflightCertifications.has(lockKey)) {
+    return res.status(409).json({
+      success: false,
+      error: "Une certification est déjà en cours pour ce document."
+    });
+  }
+
+  inflightCertifications.set(lockKey, Date.now());
+
+  try {
     const config = await getDgiConfig(hotelId);
 
     if (!Array.isArray(items) || items.length === 0) {
@@ -2790,14 +2803,13 @@ app.post('/api/dgi/certify', async (req, res) => {
     const rawCode = String(confirmRes.codeMECeFDGI || '');
     const formattedCode = rawCode.match(/.{1,4}/g)?.join('-') || rawCode;
 
-    // Extraction des 6 derniers chiffres pour l'ID du document
-    const lastSixDigits =
-      extractLastSixDigits(invoiceNumber) ||
-      extractLastSixDigits(rawCode) ||
+    // Priorité absolue à l'ID exact du document d'origine (même docId pour FV et FA)
+    const explicitId = String(requestedDocId || sourceId || invoiceNumber || '').trim();
+    const fallbackDigits =
       extractLastSixDigits(confirmRes.counters) ||
-      extractLastSixDigits(sourceId);
+      extractLastSixDigits(rawCode);
 
-    const docId = String(lastSixDigits || sourceId || submitRes.uid || Date.now());
+    const docId = explicitId || String(fallbackDigits || submitRes.uid || Date.now());
 
     const dgiSignature = {
       certified: true,
@@ -2820,7 +2832,7 @@ app.post('/api/dgi/certify', async (req, res) => {
       }
     };
 
-    // ÉTAPE C : Sauvegarde automatique dans Firestore selon l'origine de la vente
+    // ÉTAPE C : Sauvegarde sur le même docId exact
     if (hotelId) {
       const hotelRef = db.collection('hotels').doc(String(hotelId));
       const nowIso = new Date().toISOString();
@@ -2828,25 +2840,65 @@ app.post('/api/dgi/certify', async (req, res) => {
       if (sourceType === 'FNB_DIRECT') {
         const subFolder = normalizedType.toLowerCase(); // 'fv' ou 'fa'
         const typeDocRef = hotelRef.collection('direct_sales').doc(subFolder);
+        const ticketDocRef = typeDocRef.collection('tickets').doc(docId);
 
-        // Matérialise le document 'fv' ou 'fa' pour éviter un document fantôme
+        const existingSnap = await ticketDocRef.get();
+        const existingData = existingSnap.exists ? existingSnap.data() : null;
+
+        if (existingData && existingData.dgiSignature?.uid === submitRes.uid) {
+          return res.json({
+            success: true,
+            id: docId,
+            ticketId: docId,
+            docId,
+            invoiceNumber: docId,
+            dgiSignature: existingData.dgiSignature
+          });
+        }
+
+        // Si on fait une FA, on récupère les données d'origine depuis direct_sales/fv/tickets/{docId}
+        let originFvData = {};
+        if (normalizedType === 'FA') {
+          const fvOriginSnap = await hotelRef
+            .collection('direct_sales')
+            .doc('fv')
+            .collection('tickets')
+            .doc(docId)
+            .get();
+          if (fvOriginSnap.exists) {
+            originFvData = fvOriginSnap.data() || {};
+          }
+        }
+
         await typeDocRef.set({ id: subFolder, type: normalizedType }, { merge: true });
 
+        const baseDocData = normalizedType === 'FA'
+          ? {
+              ...originFvData,
+              ...(existingData || {})
+            }
+          : {
+              ...(existingData || {})
+            };
+
         const directSalePayload = {
+          ...baseDocData,
           id: docId,
           ticketId: docId,
-          invoiceNumber: docId,
+          invoiceNumber: baseDocData.invoiceNumber || docId,
           invoiceType: normalizedType,
-          sourceId: sourceId ? String(sourceId) : docId,
+          sourceId: docId,
+          sourceInvoiceId: normalizedType === 'FA' ? (baseDocData.sourceInvoiceId || docId) : (baseDocData.sourceInvoiceId || null),
           referenceOrigin: normalizedType === 'FA' ? cleanReferenceOrigin : null,
-          clientName: client?.name || 'Client comptoir',
-          totalAmount,
+          clientName: client?.name || baseDocData.clientName || 'Client comptoir',
+          totalAmount: baseDocData.totalAmount !== undefined ? baseDocData.totalAmount : totalAmount,
           dgiSignature,
           dgiStatus: 'CERTIFIED',
+          pendingDgi: false,
           updatedAt: nowIso
         };
 
-        await typeDocRef.collection('tickets').doc(docId).set(directSalePayload, { merge: true });
+        await ticketDocRef.set(directSalePayload, { merge: true });
       } else if (sourceType === 'FNB_ROOM' && sourceId && batchIndex !== null) {
         const bookingRef = hotelRef.collection('bookings').doc(String(sourceId));
         const bookingSnap = await bookingRef.get();
@@ -2872,7 +2924,7 @@ app.post('/api/dgi/certify', async (req, res) => {
             ticketId: docId,
             invoiceNumber: docId,
             invoiceType: normalizedType,
-            sourceId: sourceId ? String(sourceId) : docId,
+            sourceId: docId,
             dgiSignature,
             dgiStatus: 'CERTIFIED',
             updatedAt: nowIso
@@ -2896,8 +2948,11 @@ app.post('/api/dgi/certify', async (req, res) => {
       error: err.message,
       details: err.dgiDetails || null
     });
+  } finally {
+    inflightCertifications.delete(lockKey);
   }
 });
+
 
 app.post('/api/dgi/certify-booking', async (req, res) => {
   try {
