@@ -23,7 +23,7 @@ window.executeDbAction = async function executeDbAction(action, collectionName, 
 
     // Si ce n'est PAS une action publique et qu'il manque des infos de session, on bloque
     if (!isPublicAction && (!userEmail || !hotelId)) {
-        window.location.href = 'index.html';
+        window.location.href = 'login.html';
         return { success: false, message: "Session invalide" };
     }
 
