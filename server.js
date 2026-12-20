@@ -3264,6 +3264,494 @@ app.post('/api/dgi/test-connection', async (req, res) => {
   }
 });
 
+// ============================================================================
+// FISCAL ENGINE (COLLECTION RACINE : fiscal_engine/{CODE})
+// ============================================================================
+const FISCAL_ENGINE_COLLECTION = 'fiscal_engine';
+
+const DEFAULT_FISCAL_COUNTRIES = {
+    BJ: { code: 'BJ', name: 'Bénin', currency: 'XOF', vatStandard: 18, hotelVat: 18, stayTax: 0, stayMode: 'per_night', tourismTax: 0, regime: 'standard', base: 'HT', compound: false, rounding: 'nearest_1', authority: 'DGI Bénin • e-MECeF', note: 'TVA standard 18% (CGI art. 241), facture normalisée obligatoire.' },
+    CI: { code: 'CI', name: "Côte d'Ivoire", currency: 'XOF', vatStandard: 18, hotelVat: 18, stayTax: 1500, stayMode: 'per_night', tourismTax: 2.5, regime: 'standard', base: 'HT', compound: false, rounding: 'nearest_1', authority: 'DGI CI • FNE / TDT', note: 'TVA 18% + TDT 2,5% HT + taxe communale de nuitée.' },
+    SN: { code: 'SN', name: 'Sénégal', currency: 'XOF', vatStandard: 18, hotelVat: 10, stayTax: 1000, stayMode: 'per_night', tourismTax: 0, regime: 'standard', base: 'HT', compound: false, rounding: 'nearest_1', authority: 'DGID Sénégal', note: 'TVA standard 18%, taux réduit hôtelier 10% + taxe touristique.' },
+    CM: { code: 'CM', name: 'Cameroun', currency: 'XAF', vatStandard: 19.25, hotelVat: 19.25, stayTax: 0, stayMode: 'per_night', tourismTax: 0, regime: 'standard', base: 'HT', compound: false, rounding: 'nearest_1', authority: 'DGI Cameroun', note: 'TVA 19,25% (CAC inclus).' },
+    MA: { code: 'MA', name: 'Maroc', currency: 'MAD', vatStandard: 20, hotelVat: 10, stayTax: 0, stayMode: 'per_guest_night', tourismTax: 0, regime: 'standard', base: 'HT', compound: false, rounding: 'nearest_0_01', authority: 'DGI Maroc', note: 'TVA hôtelière 10%, taxe de séjour & promotion touristique par catégorie.' },
+    TN: { code: 'TN', name: 'Tunisie', currency: 'TND', vatStandard: 19, hotelVat: 10, stayTax: 0, stayMode: 'per_night', tourismTax: 2, regime: 'standard', base: 'HT', compound: false, rounding: 'nearest_0_01', authority: 'Ministère des Finances TN', note: 'TVA hôtelière 10% + taxe hôtelière.' },
+    NG: { code: 'NG', name: 'Nigeria', currency: 'NGN', vatStandard: 7.5, hotelVat: 7.5, stayTax: 0, stayMode: 'per_night', tourismTax: 5, regime: 'standard', base: 'HT', compound: false, rounding: 'nearest_0_01', authority: 'NRS / Lagos Hotel Tax', note: 'VAT fédérale 7,5% + taxes locales d’État.' },
+    GH: { code: 'GH', name: 'Ghana', currency: 'GHS', vatStandard: 15, hotelVat: 15, stayTax: 0, stayMode: 'per_night', tourismTax: 1, regime: 'standard', base: 'HT', compound: false, rounding: 'nearest_0_01', authority: 'GRA Ghana', note: 'VAT + NHIL/GETFund + Tourism Levy.' },
+    KE: { code: 'KE', name: 'Kenya', currency: 'KES', vatStandard: 16, hotelVat: 16, stayTax: 0, stayMode: 'per_night', tourismTax: 2, regime: 'standard', base: 'HT', compound: false, rounding: 'nearest_0_01', authority: 'KRA Kenya', note: 'VAT 16% + Tourism Levy 2%.' },
+    RW: { code: 'RW', name: 'Rwanda', currency: 'RWF', vatStandard: 18, hotelVat: 18, stayTax: 0, stayMode: 'per_night', tourismTax: 3, regime: 'standard', base: 'HT', compound: false, rounding: 'nearest_1', authority: 'RRA Rwanda • EBM', note: 'VAT 18% + Tourism Tax 3% via EBM.' }
+};
+
+function normalizeCountryPayload(raw = {}, fallbackCode = '') {
+    const cleanCode = String(raw.code || fallbackCode || raw.name || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-zA-Z0-9]/g, '')
+        .toUpperCase()
+        .slice(0, 4);
+
+    return {
+        code: cleanCode,
+        name: String(raw.name || '').trim(),
+        currency: String(raw.currency || 'XOF').trim().toUpperCase(),
+        vatStandard: Number.isFinite(Number(raw.vatStandard)) ? Number(raw.vatStandard) : 0,
+        hotelVat: Number.isFinite(Number(raw.hotelVat)) ? Number(raw.hotelVat) : 0,
+        stayTax: Number.isFinite(Number(raw.stayTax)) ? Number(raw.stayTax) : 0,
+        stayMode: raw.stayMode === 'per_guest_night' ? 'per_guest_night' : 'per_night',
+        tourismTax: Number.isFinite(Number(raw.tourismTax)) ? Number(raw.tourismTax) : 0,
+        regime: ['standard', 'zero_rated', 'exempt'].includes(raw.regime) ? raw.regime : 'standard',
+        base: raw.base === 'TTC' ? 'TTC' : 'HT',
+        compound: Boolean(raw.compound),
+        rounding: ['nearest_1', 'ceil_1', 'nearest_0_01'].includes(raw.rounding) ? raw.rounding : 'nearest_1',
+        authority: String(raw.authority || 'Administration Fiscale').trim(),
+        note: String(raw.note || '').trim()
+    };
+}
+
+function saveFiscalCountryLocalMirror(code, data) {
+    try {
+        const dirPath = path.join(LOCAL_DATA_ROOT, FISCAL_ENGINE_COLLECTION);
+        if (!fs.existsSync(dirPath)) fs.mkdirSync(dirPath, { recursive: true });
+        fs.writeFileSync(path.join(dirPath, `${code}.json`), JSON.stringify(data, null, 2), 'utf8');
+    } catch (e) {
+        console.error('[Fiscal Engine Local Mirror]', e.message);
+    }
+}
+
+function buildDefaultRegimesForCountry(src = {}) {
+    const vatStandard = Number(src.vatStandard ?? 18);
+    const hotelVat = Number(src.hotelVat ?? vatStandard);
+    const stayTax = Number(src.stayTax ?? 0);
+    const stayMode = src.stayMode || 'per_night';
+    const tourismTax = Number(src.tourismTax ?? 0);
+    const base = src.base || 'HT';
+    const compound = Boolean(src.compound);
+    const rounding = src.rounding || 'nearest_1';
+    const authority = src.authority || '';
+
+    return {
+        standard: {
+            key: 'standard',
+            label: 'Assujetti TVA (Standard)',
+            vatEnabled: true,
+            vatStandard,
+            hotelVat,
+            stayTax,
+            stayMode,
+            tourismTax,
+            base,
+            compound,
+            rounding,
+            legalRef: `Régime de droit commun (${authority || 'CGI'})`
+        },
+        zero_rated: {
+            key: 'zero_rated',
+            label: 'Taux zéro (0%)',
+            vatEnabled: true,
+            vatStandard: 0,
+            hotelVat: 0,
+            stayTax: 0,
+            stayMode: 'none',
+            tourismTax: 0,
+            base,
+            compound: false,
+            rounding,
+            legalRef: 'Opération taxable au taux de 0%'
+        },
+        exempt: {
+            key: 'exempt',
+            label: 'Exonéré (0% collecté)',
+            vatEnabled: false,
+            vatStandard: 0,
+            hotelVat: 0,
+            stayTax,
+            stayMode,
+            tourismTax: 0,
+            base,
+            compound: false,
+            rounding,
+            legalRef: 'Exonération légale : TVA non facturée (0%)'
+        }
+    };
+}
+
+function normalizeCountryCatalogPayload(input = {}, forcedCode = '') {
+    const code = String(forcedCode || input.code || '').trim().toUpperCase();
+    const defaults = DEFAULT_FISCAL_COUNTRIES[code] || {};
+    const mergedSource = { ...defaults, ...input, code };
+
+    const baseRegimes = buildDefaultRegimesForCountry(mergedSource);
+    const incomingRegimes = (input.regimes && typeof input.regimes === 'object')
+        ? input.regimes
+        : ((defaults.regimes && typeof defaults.regimes === 'object') ? defaults.regimes : {});
+
+    const regimes = { ...baseRegimes };
+    for (const [key, reg] of Object.entries(incomingRegimes)) {
+        if (!reg || typeof reg !== 'object') continue;
+        const cleanKey = String(reg.key || key).trim().toLowerCase().replace(/[^a-z0-9_]/g, '_');
+        if (!cleanKey) continue;
+        regimes[cleanKey] = {
+            ...(baseRegimes[cleanKey] || {}),
+            ...reg,
+            key: cleanKey,
+            vatEnabled: reg.vatEnabled !== undefined ? Boolean(reg.vatEnabled) : true,
+            vatStandard: Number(reg.vatStandard ?? 0),
+            hotelVat: Number(reg.hotelVat ?? 0),
+            stayTax: Number(reg.stayTax ?? 0),
+            tourismTax: Number(reg.tourismTax ?? 0)
+        };
+    }
+
+    const requestedActive = input.activeRegimeCode || input.regime || defaults.activeRegimeCode || 'standard';
+    const activeRegimeCode = regimes[requestedActive] ? requestedActive : Object.keys(regimes)[0];
+    const activeRegime = regimes[activeRegimeCode] || {};
+
+    return {
+        code,
+        name: String(mergedSource.name || code).trim(),
+        currency: String(mergedSource.currency || 'XOF').trim().toUpperCase(),
+        authority: String(mergedSource.authority || '').trim(),
+        activeRegimeCode,
+        regimes,
+        // Champs miroir du régime actif pour rétro-compatibilité lecture simple
+        regime: activeRegimeCode,
+        vatStandard: Number(activeRegime.vatStandard ?? 0),
+        hotelVat: Number(activeRegime.hotelVat ?? 0),
+        stayTax: Number(activeRegime.stayTax ?? 0),
+        stayMode: activeRegime.stayMode || 'per_night',
+        tourismTax: Number(activeRegime.tourismTax ?? 0),
+        base: activeRegime.base || 'HT',
+        compound: Boolean(activeRegime.compound),
+        rounding: activeRegime.rounding || 'nearest_1',
+        note: String(activeRegime.legalRef || mergedSource.note || '').trim()
+    };
+}
+
+app.get('/api/fiscal-engine/countries', async (req, res) => {
+    try {
+        const snapshot = await db.collection(FISCAL_ENGINE_COLLECTION).get();
+        const countries = {};
+
+        for (const [code, def] of Object.entries(DEFAULT_FISCAL_COUNTRIES)) {
+            countries[code] = normalizeCountryCatalogPayload(def, code);
+        }
+
+        snapshot.forEach(doc => {
+            const data = doc.data() || {};
+            const code = String(data.code || doc.id).toUpperCase();
+            countries[code] = normalizeCountryCatalogPayload({ ...countries[code], ...data, code }, code);
+        });
+
+        return res.json({
+            success: true,
+            collection: FISCAL_ENGINE_COLLECTION,
+            countries
+        });
+    } catch (err) {
+        console.error('[GET /api/fiscal-engine/countries]', err);
+        return res.status(500).json({
+            success: false,
+            message: 'Erreur lors du chargement des pays fiscaux.'
+        });
+    }
+});
+
+app.post('/api/fiscal-engine/countries', async (req, res) => {
+    try {
+        const body = req.body || {};
+        if (!body.name || !String(body.name).trim()) {
+            return res.status(400).json({ success: false, message: 'Le nom du pays est requis.' });
+        }
+
+        const normalized = normalizeCountryCatalogPayload(body);
+        if (!normalized.code) {
+            return res.status(400).json({ success: false, message: 'Code pays invalide.' });
+        }
+
+        const countryRef = db.collection(FISCAL_ENGINE_COLLECTION).doc(normalized.code);
+        const existingSnap = await countryRef.get();
+        const nowIso = new Date().toISOString();
+
+        const payload = {
+            ...normalized,
+            source: body.source || 'fiscal_engine_ui',
+            createdAt: existingSnap.exists ? (existingSnap.data().createdAt || nowIso) : nowIso,
+            updatedAt: nowIso
+        };
+
+        // Écrase complètement le document du pays (pas de fusion d'anciens champs orphelins)
+        await countryRef.set(payload, { merge: false });
+
+        saveFiscalCountryLocalMirror(normalized.code, payload);
+
+        return res.status(existingSnap.exists ? 200 : 201).json({
+            success: true,
+            collection: FISCAL_ENGINE_COLLECTION,
+            code: normalized.code,
+            country: payload,
+            message: `Pays ${normalized.name} (${normalized.code}) enregistré dans ${FISCAL_ENGINE_COLLECTION}.`
+        });
+    } catch (err) {
+        console.error('[POST /api/fiscal-engine/countries]', err);
+        return res.status(500).json({
+            success: false,
+            message: 'Erreur serveur lors de l’enregistrement du pays.'
+        });
+    }
+});
+
+app.put('/api/fiscal-engine/countries/:code', async (req, res) => {
+    try {
+        const code = String(req.params.code || '').trim().toUpperCase();
+        if (!code) {
+            return res.status(400).json({ success: false, message: 'Code pays manquant.' });
+        }
+
+        const countryRef = db.collection(FISCAL_ENGINE_COLLECTION).doc(code);
+        const existingSnap = await countryRef.get();
+        const baseData = existingSnap.exists
+            ? existingSnap.data()
+            : (DEFAULT_FISCAL_COUNTRIES[code] || { code });
+
+        const normalized = normalizeCountryCatalogPayload({ ...baseData, ...(req.body || {}), code }, code);
+        const nowIso = new Date().toISOString();
+
+        const payload = {
+            ...normalized,
+            source: (req.body && req.body.source) || baseData.source || 'fiscal_engine_ui',
+            createdAt: baseData.createdAt || nowIso,
+            updatedAt: nowIso
+        };
+
+        // Écrase le document du pays avec le catalogue complet de régimes
+        await countryRef.set(payload, { merge: false });
+
+        saveFiscalCountryLocalMirror(code, payload);
+
+        return res.json({
+            success: true,
+            collection: FISCAL_ENGINE_COLLECTION,
+            code,
+            country: payload,
+            message: `Règles mises à jour pour ${payload.name} (${code}).`
+        });
+    } catch (err) {
+        console.error('[PUT /api/fiscal-engine/countries/:code]', err);
+        return res.status(500).json({
+            success: false,
+            message: 'Erreur serveur lors de la mise à jour.'
+        });
+    }
+});
+
+app.delete('/api/fiscal-engine/countries/:code', async (req, res) => {
+    try {
+        const code = String(req.params.code || '').trim().toUpperCase();
+        if (!code) {
+            return res.status(400).json({ success: false, message: 'Code pays manquant.' });
+        }
+        await db.collection(FISCAL_ENGINE_COLLECTION).doc(code).delete();
+        return res.json({ success: true, message: `Pays ${code} supprimé.` });
+    } catch (err) {
+        console.error('[DELETE /api/fiscal-engine/countries/:code]', err);
+        return res.status(500).json({ success: false, message: 'Erreur lors de la suppression.' });
+    }
+});
+
+
+const FISCAL_OTP_COOKIE = 'rc_fiscal_otp';
+const FISCAL_OTP_SECRET = process.env.OTP_SECRET || process.env.TOKEN_ENC_KEY_HEX || 'change-me-in-env';
+const fiscalOtpStore = new Map(); // clé: email -> { codeHash, expiresAt, attempts }
+
+function signFiscalCookie(payloadObj) {
+    const data = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
+    const sig = crypto.createHmac('sha256', FISCAL_OTP_SECRET).update(data).digest('base64url');
+    return `${data}.${sig}`;
+}
+
+function verifyFiscalCookie(cookieVal) {
+    if (!cookieVal || !cookieVal.includes('.')) return null;
+    const [data, sig] = cookieVal.split('.');
+    const expected = crypto.createHmac('sha256', FISCAL_OTP_SECRET).update(data).digest('base64url');
+    if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) {
+        return null;
+    }
+    try {
+        const parsed = JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
+        if (!parsed.exp || Date.now() > parsed.exp) return null;
+        return parsed;
+    } catch (_) {
+        return null;
+    }
+}
+
+function parseCookies(req) {
+    const header = req.headers.cookie || '';
+    return Object.fromEntries(
+        header.split(';').map(part => {
+            const idx = part.indexOf('=');
+            if (idx === -1) return [null, null];
+            return [part.slice(0, idx).trim(), decodeURIComponent(part.slice(idx + 1).trim())];
+        }).filter(([k]) => k)
+    );
+}
+
+function hashFiscalOtp(email, code) {
+    return crypto.createHmac('sha256', FISCAL_OTP_SECRET).update(`${email}:${code}`).digest('hex');
+}
+
+function parseAllowedFiscalEmails(raw) {
+    if (!raw) return [];
+    const items = Array.isArray(raw) ? raw : String(raw).split(/[,;\s]+/);
+    return [...new Set(items.map(e => String(e).trim().toLowerCase()).filter(Boolean))];
+}
+
+async function getAuthorizedFiscalEmails(hotelId) {
+    try {
+        if (hotelId) {
+            const hotelSecSnap = await db
+                .collection('hotels')
+                .doc(String(hotelId))
+                .collection('config')
+                .doc('fiscal_security')
+                .get();
+            if (hotelSecSnap.exists) {
+                const d = hotelSecSnap.data() || {};
+                const hotelEmails = parseAllowedFiscalEmails(d.authorizedEmails || d.authorizedEmail || d.email);
+                if (hotelEmails.length > 0) return hotelEmails;
+            }
+        }
+        const globalSecSnap = await db.collection('config').doc('fiscal_security').get();
+        if (globalSecSnap.exists) {
+            const d = globalSecSnap.data() || {};
+            const globalEmails = parseAllowedFiscalEmails(d.authorizedEmails || d.authorizedEmail || d.email);
+            if (globalEmails.length > 0) return globalEmails;
+        }
+    } catch (e) {
+        console.error('[Fiscal OTP Email Lookup]', e.message);
+    }
+    return parseAllowedFiscalEmails(process.env.FISCAL_ADMIN_EMAIL);
+}
+
+function requireFiscalOtpSession(req, res, next) {
+    const cookies = parseCookies(req);
+    const session = verifyFiscalCookie(cookies[FISCAL_OTP_COOKIE]);
+    if (!session) {
+        return res.status(401).json({ success: false, message: 'Authentification OTP requise.' });
+    }
+    req.fiscalSession = session;
+    next();
+}
+
+app.post('/api/fiscal-engine/otp/send', loginLimiter, async (req, res) => {
+    try {
+        const email = String(req.body?.email || '').trim().toLowerCase();
+        const hotelId = String(req.body?.hotelId || '').trim();
+        const authorizedEmails = await getAuthorizedFiscalEmails(hotelId);
+
+        if (!email || authorizedEmails.length === 0 || !authorizedEmails.includes(email)) {
+            return res.status(403).json({ success: false, message: 'Adresse e-mail non autorisée.' });
+        }
+
+        const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
+        fiscalOtpStore.set(email, {
+            codeHash: hashFiscalOtp(email, code),
+            expiresAt: Date.now() + 10 * 60 * 1000,
+            attempts: 0
+        });
+
+        const htmlOtp = `
+            <div style="font-family: Arial, sans-serif; max-width: 560px; margin: auto; border: 1px solid #e2e8f0; border-radius: 12px; background: #fff; overflow: hidden;">
+                ${getStandardEmailHeader('Code Fiscal Engine')}
+                <div style="padding: 28px 24px; color: #334155;">
+                    <p style="margin-top:0;">Votre code de vérification à 6 chiffres pour déverrouiller <strong>Fiscal Engine</strong> est :</p>
+                    <div style="font-size: 28px; font-weight: 700; letter-spacing: 6px; text-align: center; background: #0f172a; color: #48bdb2; padding: 14px; border-radius: 8px; margin: 20px 0;">${code}</div>
+                    <p style="font-size: 13px; color: #64748b; margin-bottom: 0;">Valide 10 minutes. Si vous n'êtes pas à l'origine de cette demande, ignorez cet e-mail.</p>
+                </div>
+            </div>
+        `;
+
+        const brevoRes = await fetch('https://api.brevo.com/v3/smtp/email', {
+            method: 'POST',
+            headers: {
+                'accept': 'application/json',
+                'api-key': process.env.BREVO_SMTP_PASS,
+                'content-type': 'application/json'
+            },
+            body: JSON.stringify({
+                sender: { name: 'RoomCheck Security', email: 'noreply@centillion.online' },
+                to: [{ email }],
+                subject: 'Code de vérification - RoomCheck Fiscal Engine',
+                htmlContent: htmlOtp,
+                textContent: `Votre code Fiscal Engine est : ${code} (valide 10 minutes).`
+            })
+        });
+
+        if (!brevoRes.ok) {
+            const errTxt = await brevoRes.text();
+            console.error('[Brevo Fiscal OTP]', brevoRes.status, errTxt);
+            return res.status(502).json({ success: false, message: "Échec d'envoi de l'e-mail via Brevo." });
+        }
+
+        return res.json({ success: true, message: 'Code à 6 chiffres envoyé sur votre boîte mail.' });
+    } catch (err) {
+        console.error('[POST /api/fiscal-engine/otp/send]', err);
+        return res.status(500).json({ success: false, message: 'Erreur serveur lors de l’envoi du code.' });
+    }
+});
+
+app.post('/api/fiscal-engine/otp/verify', loginLimiter, (req, res) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const code = String(req.body?.code || '').trim();
+    const entry = fiscalOtpStore.get(email);
+
+    if (!entry || Date.now() > entry.expiresAt) {
+        fiscalOtpStore.delete(email);
+        return res.status(400).json({ authenticated: false, message: 'Code expiré ou introuvable.' });
+    }
+    if (entry.attempts >= 5) {
+        fiscalOtpStore.delete(email);
+        return res.status(429).json({ authenticated: false, message: 'Trop de tentatives. Demandez un nouveau code.' });
+    }
+
+    const expected = Buffer.from(entry.codeHash, 'hex');
+    const actual = Buffer.from(hashFiscalOtp(email, code), 'hex');
+    const valid = expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+
+    if (!valid) {
+        entry.attempts += 1;
+        return res.status(401).json({ authenticated: false, message: 'Code incorrect.' });
+    }
+
+    fiscalOtpStore.delete(email);
+    const cookieVal = signFiscalCookie({ email, exp: Date.now() + 10 * 60 * 1000 });
+    res.cookie(FISCAL_OTP_COOKIE, cookieVal, {
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: process.env.NODE_ENV === 'production',
+        maxAge: 10 * 60 * 1000,
+        path: '/'
+    });
+
+    return res.json({ authenticated: true, email });
+});
+
+app.get('/api/fiscal-engine/session', (req, res) => {
+    const cookies = parseCookies(req);
+    const session = verifyFiscalCookie(cookies[FISCAL_OTP_COOKIE]);
+    return res.json({ authenticated: Boolean(session), email: session?.email || null });
+});
+
+app.post('/api/fiscal-engine/otp/logout', (req, res) => {
+    res.clearCookie(FISCAL_OTP_COOKIE, {
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: process.env.NODE_ENV === 'production',
+        path: '/'
+    });
+    return res.json({ success: true });
+});
+
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
