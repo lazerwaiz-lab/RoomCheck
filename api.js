@@ -1,5 +1,47 @@
 // Fichier api.js - Utilisé par toutes tes pages front-end
 
+(function initApiRouting() {
+    const isLocal = window.location.hostname === 'localhost' ||
+                    window.location.hostname === '127.0.0.1' ||
+                    window.location.hostname === '';
+
+    // En local, on pointe sur le port 3000 du serveur Node.js ; en prod, sur rc.centillion.online
+    const apiBaseUrl = (isLocal ? 'http://localhost:3000' : 'https://rc.centillion.online').replace(/\/+$/, '');
+
+    window.API_BASE_URL = apiBaseUrl;
+
+    window.resolveApiUrl = function resolveApiUrl(input) {
+        if (typeof input !== 'string') return input;
+
+        if (input.startsWith('/api/')) {
+            return `${apiBaseUrl}${input}`;
+        }
+
+        if (!isLocal && input.startsWith('https://roomcheck.centillion.online/api/')) {
+            return input.replace('https://roomcheck.centillion.online', apiBaseUrl);
+        }
+
+        return input;
+    };
+
+    if (typeof window.fetch === 'function' && !window.__rcFetchPatched) {
+        const nativeFetch = window.fetch.bind(window);
+        window.__rcFetchPatched = true;
+
+        window.fetch = function patchedFetch(input, init) {
+            if (typeof input === 'string') {
+                return nativeFetch(window.resolveApiUrl(input), init);
+            }
+            if (input instanceof Request) {
+                const rewrittenUrl = window.resolveApiUrl(input.url);
+                if (rewrittenUrl !== input.url) {
+                    return nativeFetch(new Request(rewrittenUrl, input), init);
+                }
+            }
+            return nativeFetch(input, init);
+        };
+    }
+})();
 
 window.executeDbAction = async function executeDbAction(action, collectionName, docId, dataPayload = {}, requiredRole = null) {
     // 1. Autoriser explicitement les actions publiques sans session active
@@ -27,19 +69,12 @@ window.executeDbAction = async function executeDbAction(action, collectionName, 
         return { success: false, message: "Session invalide" };
     }
 
-    const isLocal = window.location.hostname === 'localhost' || 
-                window.location.hostname === '127.0.0.1' || 
-                window.location.hostname === '';
-
-// Si on est en local, on force l'API à pointer sur le port 3000 de votre serveur Node.js
-const baseUrl = isLocal
-    ? 'http://localhost:3000' 
-    : 'https://rc.centillion.online';
+    const baseUrl = window.API_BASE_URL;
 
     try {
         // 3. Choix dynamique de l'URL et du corps de la requête selon l'action
         const url = isPublicAction ? `${baseUrl}/api/public-action` : `${baseUrl}/api/execute-db-action`;
-        
+
         const requestBody = isPublicAction ? {
             action: action,
             dataPayload: dataPayload
@@ -61,8 +96,16 @@ const baseUrl = isLocal
             body: JSON.stringify(requestBody)
         });
 
-        const result = await response.json();
-        return result;
+        const rawText = await response.text();
+        try {
+            return JSON.parse(rawText);
+        } catch (_) {
+            return {
+                success: false,
+                status: response.status,
+                message: rawText.slice(0, 160) || "Réponse non JSON du serveur"
+            };
+        }
 
     } catch (error) {
         console.error("Erreur fetch executeDbAction:", error);
