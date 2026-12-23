@@ -2544,13 +2544,25 @@ async function getDgiConfig(hotelId) {
   if (!token) throw new Error("Fiscal Token OK ¡.");
   if (!ifu || ifu.length !== 13) throw new Error("Fiscal ID ¡.");
 
+  const allowedGroups = ['A', 'B', 'C', 'D', 'E', 'F'];
+  const regime = String(data.activeRegimeCode || data.regime || '').toLowerCase();
+  const vatRate = typeof data.vatRate === 'number' ? data.vatRate : 18;
+  let defaultTaxGroup = 'B';
+
+  if (data.taxExempt === true || regime === 'exempt' || regime === 'exonere' || regime === 'zero_rated' || vatRate === 0) {
+    defaultTaxGroup = 'A';
+  } else if (regime === 'tps' || regime === 'synthetique') {
+    defaultTaxGroup = allowedGroups.includes(data.tpsTaxGroup) ? data.tpsTaxGroup : 'A';
+  }
+
   return {
     baseUrl,
     token,
     ifu,
     nim,
     isProd: baseUrl.includes('sygmef.impots.bj') && !baseUrl.includes('test'),
-    vatRate: typeof data.vatRate === 'number' ? data.vatRate : 18,
+    vatRate,
+    defaultTaxGroup,
     cityTaxPerNight: typeof data.cityTaxPerNight === 'number' ? data.cityTaxPerNight : Number(data.fixedAmount || 0)
   };
 }
@@ -2719,11 +2731,15 @@ app.post('/api/dgi/certify', async (req, res) => {
 
     // Construction des lignes d'articles au format strict e-MCF (prix TTC en entiers FCFA)
     let totalAmount = 0;
+    const allowedGroups = ['A', 'B', 'C', 'D', 'E', 'F'];
     const dgiItems = items.map((item) => {
       const qty = Number(item.quantity || item.qty || 1);
       const unitPrice = Math.round(Number(item.price || item.unitPrice || 0));
-      // Groupe A = Exonéré (0%), Groupe B = Taxable TVA 18% (par défaut)
-      const taxGroup = ['A', 'B', 'C', 'D', 'E', 'F'].includes(item.taxGroup) ? item.taxGroup : 'B';
+      const requestedGroup = String(item.taxGroup || '').toUpperCase();
+      const taxGroup =
+        config.defaultTaxGroup === 'A'
+          ? 'A'
+          : (allowedGroups.includes(requestedGroup) ? requestedGroup : config.defaultTaxGroup);
 
       totalAmount += unitPrice * qty;
 
@@ -3037,7 +3053,7 @@ app.post('/api/dgi/certify-booking', async (req, res) => {
           : `Séjour Chambre ${roomLabel} (${totals.nights} nuit(s))`,
         price: totals.totalTtc,
         quantity: 1,
-        taxGroup: 'B'
+        taxGroup: config.defaultTaxGroup
       }
     ];
 
