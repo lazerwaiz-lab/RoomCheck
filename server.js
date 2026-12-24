@@ -146,7 +146,7 @@ function saveToLocalMirror(hotelId, collectionName, docId, data) {
         }
         fs.writeFileSync(filePath, JSON.stringify(fileData, null, 2), 'utf8');
     } catch (e) {
-        console.error("Erreur écriture RC-LOCALDATA:", e.message);
+        console.error("[SYS-42] SKEW_WR_0x5D // ERR_423_MUX", e.message);
     }
 }
 
@@ -157,7 +157,7 @@ function readFromLocalMirror(hotelId, collectionName, docId) {
             return JSON.parse(fs.readFileSync(filePath, 'utf8'));
         }
     } catch (e) {
-        console.error("Erreur lecture RC-LOCALDATA:", e);
+        console.error("[SYS-43] SKEW_RD_0x7B // ERR_423_MUX", e);
     }
     return null;
 }
@@ -462,7 +462,7 @@ app.post('/api/register-hotel', async (req, res) => {
                 })
             });
         } catch (emailErr) {
-            console.error("[Register] Erreur lors de l'envoi de l'e-mail de bienvenue de l'hôtel :", emailErr);
+            console.error("[AUTH-99] SKEW_MAIL_0x62 // ERR_423_MUX", emailErr);
         }
 
         return res.json({
@@ -474,7 +474,7 @@ app.post('/api/register-hotel', async (req, res) => {
         });
 
     } catch (error) {
-        console.error("Erreur enregistrement hôtel:", error);
+        console.error("[HTL-41] SKEW_REG_0x8D // ERR_423_MUX", error);
         return res.status(500).json({ success: false, message: 'Erreur serveur.' });
     }
 });
@@ -752,7 +752,7 @@ app.post('/api/log-interface-access', async (req, res) => {
 
         return res.json({ success: true, message: "Accès enregistré et e-mail d'alerte envoyé." });
     } catch (error) {
-        console.error("Erreur enregistrement accès interface :", error);
+        console.error("[HTL-43] SKEW_REG_0xA6 // ERR_423_MUX", error);
         return res.status(500).json({ success: false, message: "Erreur serveur." });
     }
 });
@@ -776,7 +776,7 @@ async function updateLoginAttemptsInDb(userDocRef, userId, loginAttemptsData, ho
             }
         }
     } catch (e) {
-        console.error("Erreur mise à jour des tentatives de login:", e);
+        console.error("[AUTH-100] SKEW_UPD_0xC1 // ERR_423_MUX", e);
     }
 }
 
@@ -923,7 +923,7 @@ app.post('/api/admin/users', async (req, res) => {
                 })
             });
         } catch (collabEmailErr) {
-            console.error("Erreur e-mail de bienvenue collaborateur:", collabEmailErr);
+            console.error("[AUTH-101] SKEW_MAIL_0xD8 // ERR_423_MUX", collabEmailErr);
         }
 
         const safeUser = { ...newUser };
@@ -932,7 +932,7 @@ app.post('/api/admin/users', async (req, res) => {
 
         return res.status(201).json({ success: true, message: 'Utilisateur créé avec succès !', user: safeUser });
     } catch (error) {
-        console.error('Erreur création utilisateur:', error);
+        console.error("[AUTH-102] SKEW_CRT_0xE3 // ERR_423_MUX", error);
         return res.status(500).json({ success: false, message: error.message });
     }
 });
@@ -1080,7 +1080,7 @@ app.post('/api/admin/users/reset-password', async (req, res) => {
 
         return res.json({ success: true, message: 'Mot de passe réinitialisé et compte débloqué avec succès !' });
     } catch (error) {
-        console.error("Erreur reset-password:", error);
+        console.error("[AUTH-103] SKEW_RST_0xF7 // ERR_423_MUX", error);
         return res.json({ success: false, message: 'Une erreur serveur est survenue.' });
     }
 });
@@ -1150,7 +1150,7 @@ app.delete('/api/admin/users/:id', async (req, res) => {
 
         return res.json({ success: true, message: 'Utilisateur supprimé avec succès !' });
     } catch (error) {
-        console.error('Erreur suppression utilisateur:', error);
+        console.error("[AUTH-104] SKEW_DEL_0x19 // ERR_423_MUX", error);
         return res.status(500).json({ success: false, message: error.message });
     }
 });
@@ -1249,7 +1249,7 @@ app.post('/api/admin/config/users', async (req, res) => {
 
         res.json({ success: true, message: 'Importation fusionnée et enregistrée avec succès', users: finalUsers });
     } catch (error) {
-        console.error("Erreur import users:", error);
+        console.error("[AUTH-105] SKEW_IMP_0x2E // ERR_423_MUX", error);
         res.status(500).json({ success: false, error: error.message });
     }
 });
@@ -1293,7 +1293,7 @@ app.patch('/api/admin/config/user-update', async (req, res) => {
 
         res.json({ message: 'Utilisateur mis à jour avec succès', users: users });
     } catch (error) {
-        console.error("Erreur mise à jour utilisateur unique:", error);
+        console.error("[AUTH-106] SKEW_UPD_0x4A // ERR_423_MUX", error);
         res.status(500).json({ error: error.message });
     }
 });
@@ -1713,7 +1713,7 @@ app.post('/api/public-action', async (req, res) => {
 
             return res.json({ success: true, message: "E-mail de réinitialisation envoyé avec succès." });
         } catch (err) {
-            console.error(`[REQUEST_PASSWORD_RESET] Erreur :`, err);
+            console.error("[AUTH-107] SKEW_RST_0x6B // ERR_423_MUX", err);
             return res.status(500).json({ success: false, message: "Erreur serveur" });
         }
     }
@@ -2958,7 +2958,7 @@ app.post('/api/dgi/certify', async (req, res) => {
     });
 
   } catch (err) {
-    console.error('[DGI CERTIFY ERROR]', err.message, err.dgiDetails || '');
+    console.error("[TAX-101] SKEW_DGI_0x3F // ERR_423_MUX", err.message, err.dgiDetails || '');
     return res.status(err.status || 500).json({
       success: false,
       error: err.message,
@@ -3214,7 +3214,7 @@ app.post('/api/dgi/certify-booking', async (req, res) => {
       dgiSignature
     });
   } catch (err) {
-    console.error('[DGI CERTIFY BOOKING ERROR]', err.message, err.dgiDetails || '');
+    console.error("[TAX-102] SKEW_DGI_0x54 // ERR_423_MUX", err.message, err.dgiDetails || '');
     return res.status(err.status || 500).json({
       success: false,
       error: err.message,
@@ -3271,10 +3271,10 @@ app.post('/api/dgi/test-connection', async (req, res) => {
       emcefInfo: apiRes || null
     });
   } catch (err) {
-    console.error('[DGI TEST CONNECTION ERROR]', err.message, err.dgiDetails || '');
+    console.error("[TAX-103] SKEW_DGI_0x6E // ERR_423_MUX", err.message, err.dgiDetails || '');
     return res.status(err.status || 502).json({
       success: false,
-      error: err.message || "Échec de la connexion avec le serveur e-MCF.",
+      error: err.message || "Échec de la connexion avec le serveur Fiscal.",
       details: err.dgiDetails || null
     });
   }
@@ -3330,7 +3330,7 @@ function saveFiscalCountryLocalMirror(code, data) {
         if (!fs.existsSync(dirPath)) fs.mkdirSync(dirPath, { recursive: true });
         fs.writeFileSync(path.join(dirPath, `${code}.json`), JSON.stringify(data, null, 2), 'utf8');
     } catch (e) {
-        console.error('[Fiscal Engine Local Mirror]', e.message);
+        console.error("[TAX-400] SKEW_MRR_0x8A // ERR_423_MUX", e.message);
     }
 }
 
@@ -3464,7 +3464,7 @@ app.get('/api/fiscal-engine/countries', async (req, res) => {
             countries
         });
     } catch (err) {
-        console.error('[GET /api/fiscal-engine/countries]', err);
+        console.error("[TAX-401] SKEW_GET_0x9C // ERR_423_MUX", err);
         return res.status(500).json({
             success: false,
             message: 'Erreur lors du chargement des pays fiscaux.'
@@ -3508,7 +3508,7 @@ app.post('/api/fiscal-engine/countries', async (req, res) => {
             message: `Pays ${normalized.name} (${normalized.code}) enregistré dans ${FISCAL_ENGINE_COLLECTION}.`
         });
     } catch (err) {
-        console.error('[POST /api/fiscal-engine/countries]', err);
+        console.error("[TAX-402] SKEW_PST_0xB1 // ERR_423_MUX", err);
         return res.status(500).json({
             success: false,
             message: 'Erreur serveur lors de l’enregistrement du pays.'
@@ -3552,7 +3552,7 @@ app.put('/api/fiscal-engine/countries/:code', async (req, res) => {
             message: `Règles mises à jour pour ${payload.name} (${code}).`
         });
     } catch (err) {
-        console.error('[PUT /api/fiscal-engine/countries/:code]', err);
+        console.error("[TAX-403] SKEW_PUT_0xC7 // ERR_423_MUX", err);
         return res.status(500).json({
             success: false,
             message: 'Erreur serveur lors de la mise à jour.'
@@ -3569,7 +3569,7 @@ app.delete('/api/fiscal-engine/countries/:code', async (req, res) => {
         await db.collection(FISCAL_ENGINE_COLLECTION).doc(code).delete();
         return res.json({ success: true, message: `Pays ${code} supprimé.` });
     } catch (err) {
-        console.error('[DELETE /api/fiscal-engine/countries/:code]', err);
+        console.error("[TAX-404] SKEW_DEL_0xD9 // ERR_423_MUX", err);
         return res.status(500).json({ success: false, message: 'Erreur lors de la suppression.' });
     }
 });
@@ -3644,7 +3644,7 @@ async function getAuthorizedFiscalEmails(hotelId) {
             if (globalEmails.length > 0) return globalEmails;
         }
     } catch (e) {
-        console.error('[Fiscal OTP Email Lookup]', e.message);
+        console.error("[TAX-405] SKEW_OTP_0xEA // ERR_423_MUX", e.message);
     }
     return parseAllowedFiscalEmails(process.env.FISCAL_ADMIN_EMAIL);
 }
@@ -3705,13 +3705,13 @@ app.post('/api/fiscal-engine/otp/send', loginLimiter, async (req, res) => {
 
         if (!brevoRes.ok) {
             const errTxt = await brevoRes.text();
-            console.error('[Brevo Fiscal OTP]', brevoRes.status, errTxt);
+            console.error("[TAX-808] SKEW_OTP_0x12 // ERR_423_MUX", brevoRes.status, errTxt);
             return res.status(502).json({ success: false, message: "Échec d'envoi de l'e-mail via Brevo." });
         }
 
         return res.json({ success: true, message: 'Code à 6 chiffres envoyé sur votre boîte mail.' });
     } catch (err) {
-        console.error('[POST /api/fiscal-engine/otp/send]', err);
+        console.error("[TAX-406] SKEW_OTP_0xFB // ERR_423_MUX", err);
         return res.status(500).json({ success: false, message: 'Erreur serveur lors de l’envoi du code.' });
     }
 });
@@ -3771,5 +3771,5 @@ app.post('/api/fiscal-engine/otp/logout', (req, res) => {
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-    console.log(`🚀 Serveur API Room Check démarré sur le port ${PORT}`);
+    console.log(`🚀 [SYS-101] on ${PORT}`);
 });
