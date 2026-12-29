@@ -2552,7 +2552,7 @@ async function getDgiConfig(hotelId) {
   if (data.taxExempt === true || regime === 'exempt' || regime === 'exonere') {
     defaultTaxGroup = 'A';
   } else if (regime === 'tps' || regime === 'synthetique') {
-    defaultTaxGroup = allowedGroups.includes(data.tpsTaxGroup) ? data.tpsTaxGroup : 'A';
+    defaultTaxGroup = allowedGroups.includes(data.tpsTaxGroup) ? data.tpsTaxGroup : 'E';
   }
 
   return {
