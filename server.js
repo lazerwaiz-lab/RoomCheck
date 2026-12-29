@@ -2545,14 +2545,15 @@ async function getDgiConfig(hotelId) {
   if (!ifu || ifu.length !== 13) throw new Error("Fiscal ID ¡.");
 
   const allowedGroups = ['A', 'B', 'C', 'D', 'E', 'F'];
-  const regime = String(data.activeRegimeCode || data.regime || '').toLowerCase();
+  const regime = String(data.activeRegimeCode || data.regime || '').trim().toLowerCase();
   const vatRate = typeof data.vatRate === 'number' ? data.vatRate : 18;
+  const tpsGroup = String(data.tpsTaxGroup || '').trim().toUpperCase();
   let defaultTaxGroup = 'B';
 
   if (data.taxExempt === true || regime === 'exempt' || regime === 'exonere') {
     defaultTaxGroup = 'A';
   } else if (regime === 'tps' || regime === 'synthetique') {
-    defaultTaxGroup = allowedGroups.includes(data.tpsTaxGroup) ? data.tpsTaxGroup : 'E';
+    defaultTaxGroup = allowedGroups.includes(tpsGroup) ? tpsGroup : 'E';
   }
 
   return {
