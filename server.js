@@ -2549,7 +2549,7 @@ async function getDgiConfig(hotelId) {
   const vatRate = typeof data.vatRate === 'number' ? data.vatRate : 18;
   let defaultTaxGroup = 'B';
 
-  if (data.taxExempt === true || regime === 'exempt' || regime === 'exonere' || regime === 'zero_rated' || vatRate === 0) {
+  if (data.taxExempt === true || regime === 'exempt' || regime === 'exonere') {
     defaultTaxGroup = 'A';
   } else if (regime === 'tps' || regime === 'synthetique') {
     defaultTaxGroup = allowedGroups.includes(data.tpsTaxGroup) ? data.tpsTaxGroup : 'A';
