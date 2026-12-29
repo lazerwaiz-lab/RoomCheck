@@ -2732,14 +2732,13 @@ app.post('/api/dgi/certify', async (req, res) => {
     // Construction des lignes d'articles au format strict e-MCF (prix TTC en entiers FCFA)
     let totalAmount = 0;
     const allowedGroups = ['A', 'B', 'C', 'D', 'E', 'F'];
+    const taxGroup = allowedGroups.includes(config.defaultTaxGroup)
+      ? config.defaultTaxGroup
+      : 'B';
+
     const dgiItems = items.map((item) => {
       const qty = Number(item.quantity || item.qty || 1);
       const unitPrice = Math.round(Number(item.price || item.unitPrice || 0));
-      const requestedGroup = String(item.taxGroup || '').toUpperCase();
-      const taxGroup =
-        config.defaultTaxGroup === 'A'
-          ? 'A'
-          : (allowedGroups.includes(requestedGroup) ? requestedGroup : config.defaultTaxGroup);
 
       totalAmount += unitPrice * qty;
 
